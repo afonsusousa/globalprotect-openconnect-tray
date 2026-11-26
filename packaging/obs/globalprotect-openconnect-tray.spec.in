@@ -107,6 +107,10 @@ tar -xJf npm-cache.tar.xz
 %build
 # The injected RUSTFLAGS could fail the build
 unset RUSTFLAGS
+# openSUSE's login profile exports CONFIG_SITE, which makes autoconf install into lib64/;
+# upstream's build.rs links the OpenConnect it builds from lib/ (local builds only: OBS
+# doesn't load the profile).
+unset CONFIG_SITE
 # Upstream: gpclient, gpservice, gpauth (+ helpers). No proprietary GUI, no GUI helper.
 make -C globalprotect-openconnect-%{gp_version} build OFFLINE=1 INCLUDE_GUI=0 BUILD_GUI_HELPER=0
 # The tray: frontend (into dist/, offline from the bundled npm cache), then the app
