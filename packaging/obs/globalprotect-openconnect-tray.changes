@@ -4,6 +4,13 @@ Thu Nov 26 13:28:33 UTC 2026 - afonsusousa <afonso.rocha@outlook.com>
 - Update to 0.2.2.
 - Update GlobalProtect-openconnect to 3.7.1 (gpclient, gpservice,
   gpauth): https://github.com/yuezk/GlobalProtect-openconnect/releases/tag/v3.7.1
+- Reconnect automatically when the VPN drops unexpectedly, with up to
+  three attempts; on by default, per connection.
+- Reconnect when the network comes back after NetworkManager took the
+  VPN down (suspend, Wi-Fi loss).
+- Show desktop notifications when the connection is lost, restored, or
+  cannot be restored.
+- Add "Start at login" to the tray and window menus.
 
 -------------------------------------------------------------------
 Tue Nov 3 18:28:35 UTC 2026 - afonsusousa <afonso.rocha@outlook.com>

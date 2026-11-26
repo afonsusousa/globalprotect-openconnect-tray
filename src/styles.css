@@ -363,6 +363,14 @@ select.text-input {
 .popover button.selected {
   color: var(--accent-text);
 }
+.popover button.checkable {
+  flex-direction: row;
+  justify-content: space-between;
+  gap: 12px;
+}
+.popover button.checkable .tick {
+  color: var(--accent-text);
+}
 .popover hr {
   border: none;
   border-top: 1px solid var(--border);
@@ -485,12 +493,13 @@ select.text-input {
   background: rgba(239, 68, 68, 0.12);
 }
 
-.sign-in-memory {
+/* A settings checkbox with an explanation under it */
+.option {
   display: flex;
   flex-direction: column;
   gap: 3px;
 }
-.sign-in-memory .sub {
+.option .sub {
   padding-left: 24px;
 }
 .link-btn {

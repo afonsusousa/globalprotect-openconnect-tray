@@ -50,6 +50,7 @@ export default function App() {
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [autostart, setAutostart] = useState(false);
   const passwordRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -59,9 +60,12 @@ export default function App() {
     });
     api.getStatus().then(setStatus);
     api.getLogs().then(setLogs);
+    api.getAutostart().then(setAutostart);
 
     const unlisten = [
       listen<Status>("status", (e) => setStatus(e.payload)),
+      // Also toggled from the tray menu.
+      listen<boolean>("autostart", (e) => setAutostart(e.payload)),
       listen<LogLine>("log", (e) => setLogs((prev) => [...prev.slice(-(MAX_LOGS - 1)), e.payload])),
       listen<string>("request-password", (e) => {
         api.listProfiles().then((list) => {
@@ -175,6 +179,7 @@ export default function App() {
                 { label: "Delete credentials", onClick: deleteCredentials, disabled: !hasCredentials, danger: true },
                 { label: "Delete connection", onClick: deleteProfile, disabled: !idle || !draft.id, danger: true },
                 { label: "Logs", onClick: () => setView("logs") },
+                { label: "Start at login", checked: autostart, onClick: () => run(() => api.setAutostart(!autostart)) },
                 { label: "Quit", onClick: () => api.quit() },
               ]}
               footer={<div className="vibe-note">Largely vibe coded · use at your own risk</div>}
@@ -286,7 +291,7 @@ function headline(status: Status) {
     case "connected":
       return "Connected";
     case "connecting":
-      return "Connecting…";
+      return status.reconnecting ? "Reconnecting…" : "Connecting…";
     case "disconnecting":
       return "Disconnecting…";
     case "error":
@@ -303,7 +308,7 @@ function StatusPill({ status, now, profile }: { status: Status; now: number; pro
       text = `Connected · ${duration(now / 1000 - status.since)}`;
       break;
     case "connecting":
-      text = "Signing in…";
+      text = status.reconnecting ? "Connection lost · reconnecting" : "Signing in…";
       break;
     case "disconnecting":
       text = "Disconnecting…";
@@ -332,6 +337,8 @@ interface MenuItem {
   onClick: () => void;
   disabled?: boolean;
   danger?: boolean;
+  /** Makes the item a toggle, showing a tick when on. */
+  checked?: boolean;
 }
 
 function Menu({ items, footer }: { items: MenuItem[]; footer?: ReactNode }) {
@@ -347,14 +354,17 @@ function Menu({ items, footer }: { items: MenuItem[]; footer?: ReactNode }) {
           {items.map((item) => (
             <button
               key={item.label}
-              className={item.danger ? "danger-text" : ""}
+              className={[item.danger && "danger-text", item.checked !== undefined && "checkable"].filter(Boolean).join(" ")}
               disabled={item.disabled}
+              role={item.checked !== undefined ? "menuitemcheckbox" : undefined}
+              aria-checked={item.checked}
               onClick={() => {
                 setOpen(false);
                 item.onClick();
               }}
             >
               {item.label}
+              {item.checked && <span className="tick">✓</span>}
             </button>
           ))}
           {footer}
@@ -640,6 +650,15 @@ function Settings({
           onToggle={(on) => set("rememberSignIn", on)}
           onDeleted={onCredentialsDeleted}
         />
+        {profile.auth !== "password" && (
+          <div className="option">
+            <label className="check">
+              <input type="checkbox" checked={profile.autoReconnect} onChange={(e) => set("autoReconnect", e.target.checked)} />
+              Reconnect automatically
+            </label>
+            <div className="sub">If the connection drops or the network comes back after sleep, sign in and connect again.</div>
+          </div>
+        )}
         <label className="check">
           <input type="checkbox" checked={profile.ignoreTlsErrors} onChange={(e) => set("ignoreTlsErrors", e.target.checked)} />
           Ignore TLS errors (insecure)
@@ -670,7 +689,7 @@ function SignInMemory({
   }, [profile.id]);
 
   return (
-    <div className="sign-in-memory">
+    <div className="option">
       <label className="check">
         <input type="checkbox" checked={profile.rememberSignIn} onChange={(e) => onToggle(e.target.checked)} />
         Remember sign-in

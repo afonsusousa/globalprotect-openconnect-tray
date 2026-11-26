@@ -47,6 +47,10 @@ pub struct Profile {
   /// On by default (user preference); can be turned off per connection in Settings.
   #[serde(default = "enabled")]
   pub ignore_tls_errors: bool,
+  /// Sign in and connect again when the tunnel drops or the network comes back.
+  /// Not possible for password sign-in, whose password is never stored.
+  #[serde(default = "enabled")]
+  pub auto_reconnect: bool,
 }
 
 fn enabled() -> bool {
@@ -343,6 +347,7 @@ mod tests {
     // Profiles saved before this option existed (or with the old `cookieCache` key) default to on.
     let old: Profile = serde_json::from_str(r#"{"id":"p1","name":"W","portal":"vpn.example.com","cookieCache":false}"#).unwrap();
     assert!(old.remember_sign_in);
+    assert!(old.auto_reconnect, "saved connections start reconnecting automatically");
     let path = store.sign_in_cache(&old).unwrap();
     assert!(path.ends_with("sign-in/p1.json"));
     let args = old.sign_in_args(Some(&path), false);

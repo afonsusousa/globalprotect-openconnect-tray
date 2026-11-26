@@ -1,3 +1,4 @@
+mod desktop;
 mod profile;
 mod vpn;
 
@@ -6,10 +7,11 @@ use std::sync::Arc;
 use tauri::{
   AppHandle, Emitter, Manager, State, WindowEvent,
   image::Image,
-  menu::{Menu, MenuItem, PredefinedMenuItem, Submenu},
+  menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
   tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
 
+use desktop::Autostart;
 use profile::{Profile, ProfileStore};
 use vpn::{Hooks, LogLine, Status, Vpn};
 
@@ -21,6 +23,7 @@ const ICON_DISCONNECTED: &[u8] = include_bytes!("../icons/tray-disconnected.png"
 struct AppState {
   vpn: Arc<Vpn>,
   profiles: ProfileStore,
+  autostart: Autostart,
 }
 
 type CmdResult<T> = Result<T, String>;
@@ -86,6 +89,24 @@ fn clear_logs(state: State<AppState>) {
   state.vpn.clear_logs()
 }
 
+#[tauri::command]
+fn get_autostart(state: State<AppState>) -> bool {
+  state.autostart.enabled()
+}
+
+#[tauri::command]
+fn set_autostart(app: AppHandle, state: State<AppState>, enabled: bool) -> CmdResult<()> {
+  set_autostart_and_sync(&app, &state.autostart, enabled).map_err(err)
+}
+
+/// Changes the setting and updates both places that show it (tray menu, window menu).
+fn set_autostart_and_sync(app: &AppHandle, autostart: &Autostart, enabled: bool) -> anyhow::Result<()> {
+  let result = autostart.set(enabled);
+  let _ = app.emit("autostart", autostart.enabled());
+  refresh_tray(app);
+  result
+}
+
 /// Quitting closes gpservice's control pipe, which disconnects the VPN.
 #[tauri::command]
 fn quit(app: AppHandle) {
@@ -141,7 +162,12 @@ fn icon_for(status: &Status) -> &'static [u8] {
   }
 }
 
-fn build_menu(app: &AppHandle, status: &Status, profiles: &[Profile]) -> tauri::Result<Menu<tauri::Wry>> {
+fn build_menu(
+  app: &AppHandle,
+  status: &Status,
+  profiles: &[Profile],
+  autostart: bool,
+) -> tauri::Result<Menu<tauri::Wry>> {
   let menu = Menu::new(app)?;
   let mut label = status.label();
   if label.chars().count() > 60 {
@@ -165,6 +191,14 @@ fn build_menu(app: &AppHandle, status: &Status, profiles: &[Profile]) -> tauri::
   menu.append(&MenuItem::with_id(app, "disconnect", text, enabled, None::<&str>)?)?;
   menu.append(&PredefinedMenuItem::separator(app)?)?;
   menu.append(&MenuItem::with_id(app, "show", "Open window", true, None::<&str>)?)?;
+  menu.append(&CheckMenuItem::with_id(
+    app,
+    "autostart",
+    "Start at login",
+    true,
+    autostart,
+    None::<&str>,
+  )?)?;
   menu.append(&MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?)?;
   Ok(menu)
 }
@@ -178,7 +212,8 @@ fn refresh_tray(app: &AppHandle) {
       return;
     };
     let result = (|| -> tauri::Result<()> {
-      tray.set_menu(Some(build_menu(&handle, &status, &state.profiles.load())?))?;
+      let menu = build_menu(&handle, &status, &state.profiles.load(), state.autostart.enabled())?;
+      tray.set_menu(Some(menu))?;
       tray.set_tooltip(Some(status.label()))?;
       tray.set_icon(Some(Image::from_bytes(icon_for(&status))?))?;
       Ok(())
@@ -194,6 +229,13 @@ fn on_menu(app: &AppHandle, id: &str) {
   match id {
     "show" => show_window(app),
     "quit" => app.exit(0),
+    "autostart" => {
+      // The check item has already flipped itself; the file is the source of truth.
+      let enabled = !state.autostart.enabled();
+      if let Err(e) = set_autostart_and_sync(app, &state.autostart, enabled) {
+        state.vpn.log("ERROR", format!("{e:#}"));
+      }
+    }
     "disconnect" => {
       let vpn = state.vpn.clone();
       tauri::async_runtime::spawn(async move {
@@ -255,11 +297,13 @@ fn main() {
         on_log: Box::new(move |line| {
           let _ = log_handle.emit("log", line);
         }),
+        on_notify: Box::new(desktop::notify),
       };
       let vpn = Arc::new(Vpn::new(hooks));
       app.manage(AppState {
         vpn: vpn.clone(),
         profiles: ProfileStore::new(config_dir),
+        autostart: Autostart::new(&app.path().config_dir()?),
       });
 
       TrayIconBuilder::with_id(TRAY_ID)
@@ -310,6 +354,8 @@ fn main() {
       close_window,
       has_saved_sign_in,
       forget_sign_in,
+      get_autostart,
+      set_autostart,
       quit
     ])
     .run(tauri::generate_context!())

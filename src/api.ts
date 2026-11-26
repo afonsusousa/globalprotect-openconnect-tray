@@ -14,11 +14,12 @@ export interface Profile {
   hip: boolean;
   rememberSignIn: boolean;
   ignoreTlsErrors: boolean;
+  autoReconnect: boolean;
 }
 
 export type Status =
   | { state: "disconnected" }
-  | { state: "connecting"; profileId: string; profileName: string }
+  | { state: "connecting"; profileId: string; profileName: string; reconnecting: boolean }
   | { state: "connected"; profileId: string | null; profileName: string | null; since: number }
   | { state: "disconnecting" }
   | { state: "error"; message: string };
@@ -41,6 +42,7 @@ export const emptyProfile = (): Profile => ({
   hip: false,
   rememberSignIn: true,
   ignoreTlsErrors: true,
+  autoReconnect: true,
 });
 
 export const api = {
@@ -56,4 +58,6 @@ export const api = {
   closeWindow: () => invoke<void>("close_window"),
   hasSavedSignIn: (id: string) => invoke<boolean>("has_saved_sign_in", { id }),
   forgetSignIn: (id: string) => invoke<void>("forget_sign_in", { id }),
+  getAutostart: () => invoke<boolean>("get_autostart"),
+  setAutostart: (enabled: boolean) => invoke<void>("set_autostart", { enabled }),
 };

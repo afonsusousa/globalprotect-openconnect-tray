@@ -9,6 +9,11 @@
 //! 3. Sign-in runs unprivileged: `gpclient connect --cookie-only` does the portal,
 //!    SAML/password and gateway login as the desktop user and prints the cookie.
 //! 4. The cookie is handed to the service in a `Connect` request; it builds the tunnel.
+//!
+//! Once a connection is up it becomes the *target*: if the tunnel drops unexpectedly, or
+//! the network comes back after NetworkManager took the VPN down (suspend, Wi-Fi loss),
+//! the same sign-in and connect run again, a few times with backoff. Disconnecting by
+//! hand clears the target.
 
 use std::{
   collections::{HashMap, VecDeque},
@@ -63,6 +68,8 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 const MAX_LOG_LINES: usize = 1000;
 const MAX_CREDENTIAL_FRAME: usize = 4096;
+/// How long to wait before each automatic reconnect attempt; after the last one, give up.
+const RETRY_DELAYS: [Duration; 3] = [Duration::from_secs(3), Duration::from_secs(10), Duration::from_secs(30)];
 
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -71,6 +78,8 @@ pub enum Status {
   Connecting {
     profile_id: String,
     profile_name: String,
+    /// An automatic attempt after a drop or network resume, not one the user started.
+    reconnecting: bool,
   },
   Connected {
     profile_id: Option<String>,
@@ -87,6 +96,11 @@ impl Status {
   pub fn label(&self) -> String {
     match self {
       Status::Disconnected => "Disconnected".into(),
+      Status::Connecting {
+        profile_name,
+        reconnecting: true,
+        ..
+      } => format!("Reconnecting to {profile_name}…"),
       Status::Connecting { profile_name, .. } => format!("Connecting to {profile_name}…"),
       Status::Connected {
         profile_name: Some(name),
@@ -110,20 +124,52 @@ pub struct LogLine {
   pub message: String,
 }
 
+/// Shows a desktop notification: summary, body.
+pub type Notify = Box<dyn Fn(&str, &str) + Send + Sync>;
+
 pub struct Hooks {
   pub on_status: Box<dyn Fn(&Status) + Send + Sync>,
   pub on_log: Box<dyn Fn(&LogLine) + Send + Sync>,
+  pub on_notify: Notify,
 }
 
 type Reply = oneshot::Sender<anyhow::Result<()>>;
+
+/// A connection to (re)establish: the profile and where its sign-in is remembered.
+#[derive(Clone, Debug)]
+pub struct Target {
+  pub profile: Profile,
+  pub sign_in_cache: Option<PathBuf>,
+}
+
+/// What to do after the VPN dropped or an automatic reconnect attempt failed.
+#[derive(Debug)]
+enum Recovery {
+  /// Try again: the attempt number (1-based) and the delay before it.
+  Retry(Target, usize, Duration),
+  /// Stop, and show this message.
+  GiveUp(String),
+}
 
 #[derive(Default)]
 struct Inner {
   status: Option<Status>,
   logs: VecDeque<LogLine>,
   last_error: Option<String>,
-  /// The profile of the connection we started, for labelling service states.
-  profile: Option<(String, String)>,
+  /// The connection we started (or are starting), for labelling service states.
+  current: Option<Target>,
+  /// The connection to restore after a drop or network resume: the last one that came
+  /// up. Cleared when the user disconnects or cancels.
+  target: Option<Target>,
+  /// Automatic reconnect attempts since the connection was last up.
+  retries: usize,
+  /// An automatic attempt has handed its cookie to the service and awaits the outcome.
+  pending_auto: bool,
+  /// A "connection lost" notification is showing, so success should say "reconnected".
+  notified_loss: bool,
+  /// The service attempt whose drop was last handled; the service repeats its state in
+  /// later events and snapshots, and each drop must be acted on once.
+  handled_drop: Option<u64>,
   /// Set while `gpclient --cookie-only` is signing in; sending cancels it.
   cancel_auth: Option<oneshot::Sender<()>>,
   /// Counts connect attempts, so a finished attempt never touches a newer one's state.
@@ -131,6 +177,31 @@ struct Inner {
   /// Channel to the attached service session, once ready.
   service: Option<mpsc::Sender<(WsRequest, Reply)>>,
   service_starting: bool,
+}
+
+impl Inner {
+  /// Decides how to recover from a drop (or a failed automatic attempt), and records it.
+  fn recovery(&mut self, reason: String) -> Recovery {
+    self.pending_auto = false;
+    let retryable = self
+      .target
+      .as_ref()
+      .is_some_and(|t| t.profile.auto_reconnect && !t.profile.needs_password());
+    if retryable && self.retries < RETRY_DELAYS.len() {
+      let delay = RETRY_DELAYS[self.retries];
+      self.retries += 1;
+      return Recovery::Retry(self.target.clone().unwrap(), self.retries, delay);
+    }
+    let gave_up = self.retries > 0;
+    self.target = None;
+    self.retries = 0;
+    self.notified_loss = false;
+    Recovery::GiveUp(if gave_up {
+      format!("Could not reconnect: {reason}")
+    } else {
+      reason
+    })
+  }
 }
 
 pub struct Vpn {
@@ -307,6 +378,8 @@ impl Vpn {
       credential.product_version(),
       env!("GPAPI_VERSION")
     );
+    // A new service numbers its attempts from scratch.
+    self.inner.lock().unwrap().handled_drop = None;
 
     let (tx, mut rx) = mpsc::channel::<(WsRequest, Reply)>(8);
     let mut tx = Some(tx);
@@ -360,6 +433,8 @@ impl Vpn {
                   }
                 }
                 ServerMessage::Event { event: WsEvent::VpnState(state), .. } => self.apply_service_state(state),
+                // NetworkManager's hook: the network is back after it took the VPN down.
+                ServerMessage::Event { event: WsEvent::ResumeConnection, .. } => self.resume(),
                 ServerMessage::Event { event: WsEvent::VpnEnv(env), .. }
                 | ServerMessage::Snapshot { snapshot: env, .. } => self.apply_service_state(env.vpn_state),
                 ServerMessage::Event { .. } | ServerMessage::TunnelStatistics { .. } => {}
@@ -383,7 +458,7 @@ impl Vpn {
     }
   }
 
-  async fn attach(&self, credential: &SessionCredential) -> anyhow::Result<(Socket, NoiseTransport)> {
+  async fn attach(self: &Arc<Self>, credential: &SessionCredential) -> anyhow::Result<(Socket, NoiseTransport)> {
     let endpoint = ws_endpoint().await.context("gpservice is not listening yet")?;
     let config = WebSocketConfig::default()
       .max_message_size(Some(MAX_WS_MESSAGE))
@@ -424,25 +499,30 @@ impl Vpn {
     Ok((socket, noise))
   }
 
-  fn apply_service_state(&self, state: VpnState) {
-    let (signing_in, profile) = {
+  fn apply_service_state(self: &Arc<Self>, state: VpnState) {
+    let (signing_in, pending_auto, current) = {
       let inner = self.inner.lock().unwrap();
-      (inner.cancel_auth.is_some(), inner.profile.clone())
+      (inner.cancel_auth.is_some(), inner.pending_auto, inner.current.clone())
     };
-    let (profile_id, profile_name) = match profile {
-      Some((id, name)) => (Some(id), Some(name)),
+    // While we are signing in the service is idle, and any end state it reports is from
+    // before; keep showing "Connecting".
+    if signing_in && !matches!(state, VpnState::Connecting(_) | VpnState::Connected(_)) {
+      return;
+    }
+    let (profile_id, profile_name) = match current {
+      Some(t) => (Some(t.profile.id), Some(t.profile.name)),
       None => (None, None),
     };
     let status = match state {
-      // While we are signing in, the service is idle; keep showing "Connecting".
-      VpnState::Disconnected if signing_in => return,
       VpnState::Disconnected => Status::Disconnected,
       VpnState::Connecting(info) => Status::Connecting {
         profile_id: profile_id.unwrap_or_default(),
         profile_name: profile_name.unwrap_or_else(|| info.portal().to_string()),
+        reconnecting: pending_auto,
       },
       VpnState::Connected(connected) => {
         let name = profile_name.or_else(|| Some(connected.info().portal().to_string()));
+        self.connection_up(name.as_deref().unwrap_or_default());
         Status::Connected {
           profile_id,
           profile_name: name,
@@ -450,15 +530,112 @@ impl Vpn {
         }
       }
       VpnState::Disconnecting => Status::Disconnecting,
+      // An automatic attempt got as far as the service, which then failed it.
+      VpnState::Failed(message) if pending_auto => return self.connection_lost(message),
       VpnState::Failed(message) => Status::Error { message },
-      VpnState::UnexpectedDisconnect { reason, .. } => Status::Error {
-        message: reason.unwrap_or_else(|| "The VPN disconnected unexpectedly".into()),
-      },
-      VpnState::ReconnectRequired(_) => Status::Error {
-        message: "The VPN session expired. Connect again to sign in.".into(),
-      },
+      VpnState::UnexpectedDisconnect { attempt, reason, .. } => {
+        if self.first_report_of_drop(attempt) {
+          self.connection_lost(reason.unwrap_or_else(|| "The VPN disconnected unexpectedly".into()));
+        }
+        return;
+      }
+      // Only raised for a network change in script-tun mode, which the tray doesn't use;
+      // a plain connect replaces the stalled attempt.
+      VpnState::ReconnectRequired(request) => {
+        if self.first_report_of_drop(request.attempt) {
+          self.connection_lost("The network changed".into());
+        }
+        return;
+      }
     };
     self.set_status(status);
+  }
+
+  fn first_report_of_drop(&self, attempt: u64) -> bool {
+    let mut inner = self.inner.lock().unwrap();
+    inner.handled_drop.replace(attempt) != Some(attempt)
+  }
+
+  /// The service reports the tunnel up: this is now the connection to restore.
+  fn connection_up(&self, name: &str) {
+    let reconnected = {
+      let mut inner = self.inner.lock().unwrap();
+      inner.target = inner.current.clone();
+      inner.retries = 0;
+      inner.pending_auto = false;
+      std::mem::take(&mut inner.notified_loss)
+    };
+    if reconnected {
+      self.log("INFO", format!("Reconnected to {name}"));
+      (self.hooks.on_notify)("VPN reconnected", &format!("Connected to {name} again."));
+    }
+  }
+
+  /// The tunnel dropped, or an automatic reconnect failed: retry with backoff, or give up.
+  fn connection_lost(self: &Arc<Self>, reason: String) {
+    let recovery = self.inner.lock().unwrap().recovery(reason.clone());
+    match recovery {
+      Recovery::Retry(target, n, delay) => {
+        let announce = {
+          let mut inner = self.inner.lock().unwrap();
+          !std::mem::replace(&mut inner.notified_loss, true)
+        };
+        if announce {
+          (self.hooks.on_notify)(
+            "VPN connection lost",
+            &format!("Reconnecting to {}…", target.profile.name),
+          );
+        }
+        self.log(
+          "WARN",
+          format!(
+            "{reason}; reconnecting in {}s (attempt {n} of {})",
+            delay.as_secs(),
+            RETRY_DELAYS.len()
+          ),
+        );
+        self.reconnect(target, delay);
+      }
+      Recovery::GiveUp(message) => {
+        (self.hooks.on_notify)("VPN disconnected", &message);
+        self.set_status(Status::Error { message });
+      }
+    }
+  }
+
+  /// NetworkManager brought the network back after taking the VPN down for it (suspend,
+  /// Wi-Fi loss): restore the connection that was up, unless the user ended it.
+  fn resume(self: &Arc<Self>) {
+    let target = {
+      let mut inner = self.inner.lock().unwrap();
+      let idle = inner.status.as_ref().is_none_or(Status::is_idle);
+      if !idle || inner.cancel_auth.is_some() {
+        return;
+      }
+      let Some(target) = inner.target.clone() else { return };
+      if !target.profile.auto_reconnect || target.profile.needs_password() {
+        drop(inner);
+        (self.hooks.on_notify)(
+          "Network is back",
+          &format!("Connect to {} again from the tray.", target.profile.name),
+        );
+        return;
+      }
+      // Counts as the first attempt, so failures continue the usual backoff.
+      inner.retries = 1;
+      target
+    };
+    self.log("INFO", format!("Network is back; reconnecting to {}", target.profile.name));
+    self.reconnect(target, RETRY_DELAYS[0]);
+  }
+
+  fn reconnect(self: &Arc<Self>, target: Target, delay: Duration) {
+    if let Err(err) = self.start(target, None, None, Some(delay)) {
+      self.log("ERROR", format!("{err:#}"));
+      self.set_status(Status::Error {
+        message: format!("{err:#}"),
+      });
+    }
   }
 
   async fn request(&self, request: WsRequest) -> anyhow::Result<()> {
@@ -500,28 +677,49 @@ impl Vpn {
     sign_in_cache: Option<PathBuf>,
     clean_marker: Option<PathBuf>,
   ) -> anyhow::Result<()> {
+    self.start(Target { profile, sign_in_cache }, password, clean_marker, None)
+  }
+
+  /// Starts a sign-in and connect. `retry_delay` marks an automatic attempt, which waits
+  /// that long first (cancellable) and, if it fails, continues the reconnect backoff.
+  fn start(
+    self: &Arc<Self>,
+    target: Target,
+    password: Option<String>,
+    clean_marker: Option<PathBuf>,
+    retry_delay: Option<Duration>,
+  ) -> anyhow::Result<()> {
+    let profile = &target.profile;
     profile.validate()?;
     let password = password.filter(|p| !p.is_empty()).map(Zeroizing::new);
     if profile.needs_password() && password.is_none() {
       bail!("A password is required for this connection");
     }
     let gpclient = find_gpclient()?;
+    let auto = retry_delay.is_some();
 
     // Check and claim in one step, so two quick clicks can't both start a sign-in.
     let (cancel_tx, cancel_rx) = oneshot::channel();
     let connecting = Status::Connecting {
       profile_id: profile.id.clone(),
       profile_name: profile.name.clone(),
+      reconnecting: auto,
     };
     let attempt = {
       let mut inner = self.inner.lock().unwrap();
-      if !inner.status.as_ref().is_none_or(Status::is_idle) || inner.cancel_auth.is_some() {
+      // An automatic attempt follows a drop or failure, while still showing "Connecting".
+      let idle = auto || inner.status.as_ref().is_none_or(Status::is_idle);
+      if !idle || inner.cancel_auth.is_some() {
         bail!("A connection is already in progress");
+      }
+      if !auto {
+        inner.retries = 0;
+        inner.notified_loss = false;
       }
       inner.attempt += 1;
       inner.last_error = None;
       inner.cancel_auth = Some(cancel_tx);
-      inner.profile = Some((profile.id.clone(), profile.name.clone()));
+      inner.current = Some(target.clone());
       inner.status = Some(connecting.clone());
       inner.attempt
     };
@@ -531,7 +729,7 @@ impl Vpn {
     let this = self.clone();
     tokio::spawn(async move {
       let result = this
-        .sign_in_and_connect(&gpclient, &profile, password, sign_in_cache, clean_marker, cancel_rx)
+        .sign_in_and_connect(&gpclient, &target, password, clean_marker, cancel_rx, retry_delay)
         .await;
       {
         let mut inner = this.inner.lock().unwrap();
@@ -555,7 +753,11 @@ impl Vpn {
             .take()
             .unwrap_or_else(|| format!("{err:#}"));
           this.log("ERROR", format!("{err:#}"));
-          this.set_status(Status::Error { message });
+          if auto {
+            this.connection_lost(message);
+          } else {
+            this.set_status(Status::Error { message });
+          }
         }
       }
     });
@@ -565,12 +767,19 @@ impl Vpn {
   async fn sign_in_and_connect(
     self: &Arc<Self>,
     gpclient: &PathBuf,
-    profile: &Profile,
+    target: &Target,
     password: Option<Zeroizing<String>>,
-    sign_in_cache: Option<PathBuf>,
     clean_marker: Option<PathBuf>,
-    cancel: oneshot::Receiver<()>,
+    mut cancel: oneshot::Receiver<()>,
+    retry_delay: Option<Duration>,
   ) -> anyhow::Result<()> {
+    if let Some(delay) = retry_delay {
+      tokio::select! {
+        _ = tokio::time::sleep(delay) => {}
+        _ = &mut cancel => return Err(Cancelled.into()),
+      }
+    }
+    let Target { profile, sign_in_cache } = target;
     let clean = clean_marker.is_some();
     if let Some(dir) = sign_in_cache.as_deref().and_then(|p| p.parent()) {
       create_private_dir(dir)?;
@@ -602,7 +811,7 @@ impl Vpn {
 
     let (output, status) = tokio::select! {
       result = async { tokio::join!(read_cookie_output(stdout), child.wait()) } => result,
-      _ = cancel => {
+      _ = &mut cancel => {
         let _ = child.kill().await;
         return Err(Cancelled.into());
       }
@@ -622,27 +831,39 @@ impl Vpn {
     }
     self.log("INFO", format!("Signed in; connecting to gateway {host}"));
 
-    // From here the service owns progress reporting.
-    {
-      let mut inner = self.inner.lock().unwrap();
-      if inner.cancel_auth.take().is_none() {
-        return Err(Cancelled.into());
-      }
-    }
     // Same OS profile gpclient used for gateway login, so the cookie stays valid. Collecting
     // it reads host facts (with its own time limit), so keep it off the async workers.
     let os_profile = tokio::task::spawn_blocking(|| collect_profile(OsProfile::builder(runtime_client_os()), None))
       .await
       .context("Cannot collect the OS profile")?;
     let request = build_connect_request(profile, cookie, host, &os_profile)?;
+
+    // From here the service owns progress reporting.
+    {
+      let mut inner = self.inner.lock().unwrap();
+      if inner.cancel_auth.take().is_none() {
+        return Err(Cancelled.into());
+      }
+      inner.pending_auto = retry_delay.is_some();
+    }
     // Restarts the service if it stopped while we were signing in.
     self.start_service();
     self.request(WsRequest::Connect(Box::new(request))).await
   }
 
-  /// Cancels a sign-in in progress, or asks the service to disconnect.
+  /// Cancels a sign-in (or a pending reconnect), or asks the service to disconnect. Either
+  /// way the connection is no longer restored automatically.
   pub async fn disconnect(self: Arc<Self>) -> anyhow::Result<()> {
-    if let Some(cancel) = self.inner.lock().unwrap().cancel_auth.take() {
+    let cancel = {
+      let mut inner = self.inner.lock().unwrap();
+      inner.target = None;
+      inner.current = None;
+      inner.retries = 0;
+      inner.pending_auto = false;
+      inner.notified_loss = false;
+      inner.cancel_auth.take()
+    };
+    if let Some(cancel) = cancel {
       let _ = cancel.send(());
       return Ok(());
     }
@@ -798,11 +1019,31 @@ fn find_gpclient() -> anyhow::Result<PathBuf> {
 mod tests {
   use super::*;
 
-  fn vpn() -> Vpn {
-    Vpn::new(Hooks {
+  fn vpn() -> Arc<Vpn> {
+    Arc::new(Vpn::new(Hooks {
       on_status: Box::new(|_| {}),
       on_log: Box::new(|_| {}),
-    })
+      on_notify: Box::new(|_, _| {}),
+    }))
+  }
+
+  fn target(profile: Profile) -> Target {
+    Target {
+      profile: Profile {
+        id: "p1".into(),
+        name: "Work".into(),
+        portal: "vpn.example.com".into(),
+        ..profile
+      },
+      sign_in_cache: None,
+    }
+  }
+
+  fn saml() -> Profile {
+    Profile {
+      auto_reconnect: true,
+      ..Default::default()
+    }
   }
 
   #[test]
@@ -842,6 +1083,81 @@ mod tests {
   }
 
   #[test]
+  fn reconnects_with_backoff_then_gives_up() {
+    let mut inner = Inner {
+      target: Some(target(saml())),
+      ..Default::default()
+    };
+    for (n, delay) in RETRY_DELAYS.iter().enumerate() {
+      match inner.recovery("boom".into()) {
+        Recovery::Retry(t, attempt, d) => {
+          assert_eq!((t.profile.id.as_str(), attempt, d), ("p1", n + 1, *delay));
+        }
+        other => panic!("expected a retry, got {other:?}"),
+      }
+    }
+    match inner.recovery("boom".into()) {
+      Recovery::GiveUp(message) => assert_eq!(message, "Could not reconnect: boom"),
+      other => panic!("expected to give up, got {other:?}"),
+    }
+    assert!(inner.target.is_none(), "giving up forgets the connection");
+    assert_eq!(inner.retries, 0);
+  }
+
+  #[test]
+  fn does_not_reconnect_without_a_target_or_when_it_cannot() {
+    let mut inner = Inner::default();
+    assert!(matches!(inner.recovery("dropped".into()), Recovery::GiveUp(m) if m == "dropped"));
+
+    let password = Profile {
+      auth: crate::profile::AuthMethod::Password,
+      username: "alice".into(),
+      ..saml()
+    };
+    let off = Profile {
+      auto_reconnect: false,
+      ..saml()
+    };
+    for profile in [password, off] {
+      let mut inner = Inner {
+        target: Some(target(profile)),
+        ..Default::default()
+      };
+      assert!(matches!(inner.recovery("dropped".into()), Recovery::GiveUp(m) if m == "dropped"));
+      assert!(inner.target.is_none());
+    }
+  }
+
+  #[test]
+  fn an_unexpected_drop_is_handled_once() {
+    let notices = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = notices.clone();
+    let vpn = Arc::new(Vpn::new(Hooks {
+      on_status: Box::new(|_| {}),
+      on_log: Box::new(|_| {}),
+      on_notify: Box::new(move |summary, _| seen.lock().unwrap().push(summary.to_string())),
+    }));
+    let drop = |attempt| VpnState::UnexpectedDisconnect {
+      attempt,
+      owner: Uuid::new_v4(),
+      reason: Some("tunnel died".into()),
+    };
+    // No connection to restore: report it and stop.
+    vpn.apply_service_state(drop(4));
+    assert_eq!(
+      vpn.status(),
+      Status::Error {
+        message: "tunnel died".into()
+      }
+    );
+    // The service repeats its state in later events; the same drop must not act again.
+    vpn.set_status(Status::Disconnected);
+    vpn.apply_service_state(drop(4));
+    assert_eq!(vpn.status(), Status::Disconnected);
+    assert_eq!(*notices.lock().unwrap(), ["VPN disconnected"]);
+  }
+
+  #[test]
   fn json_logs_are_parsed_and_first_error_is_kept() {
     let vpn = vpn();
     vpn.log_raw(r#"{"timestamp":"t","level":"INFO","target":"gpclient","message":"hello"}"#);
@@ -860,15 +1176,19 @@ mod tests {
     let json = serde_json::to_value(Status::Connecting {
       profile_id: "a".into(),
       profile_name: "Work".into(),
+      reconnecting: true,
     })
     .unwrap();
-    assert_eq!(json, serde_json::json!({"state": "connecting", "profileId": "a", "profileName": "Work"}));
+    assert_eq!(
+      json,
+      serde_json::json!({"state": "connecting", "profileId": "a", "profileName": "Work", "reconnecting": true})
+    );
   }
 
   #[test]
   fn service_states_map_to_status() {
     let vpn = vpn();
-    vpn.inner.lock().unwrap().profile = Some(("p1".into(), "Work".into()));
+    vpn.inner.lock().unwrap().current = Some(target(saml()));
     vpn.apply_service_state(VpnState::Failed("boom".into()));
     assert_eq!(vpn.status(), Status::Error { message: "boom".into() });
     vpn.apply_service_state(VpnState::Disconnecting);
@@ -880,8 +1200,10 @@ mod tests {
     vpn.set_status(Status::Connecting {
       profile_id: "p1".into(),
       profile_name: "Work".into(),
+      reconnecting: false,
     });
     vpn.apply_service_state(VpnState::Disconnected);
+    vpn.apply_service_state(VpnState::Failed("stale".into()));
     assert!(matches!(vpn.status(), Status::Connecting { .. }));
   }
 }
