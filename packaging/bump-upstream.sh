@@ -130,7 +130,7 @@ EOF
 if [[ -n "$RUST_NOTE" ]]; then
   cat <<EOF
 
-Note: upstream now needs Rust $RUST_VERSION. On OBS, an Ubuntu release without
-rustc-$RUST_VERSION/cargo-$RUST_VERSION becomes "unresolvable"; drop it or wait for the package.
+Note: upstream now needs Rust $RUST_VERSION. On OBS, a release whose default
+cargo/rustc is older becomes "unresolvable"; drop it or wait for an update.
 EOF
 fi

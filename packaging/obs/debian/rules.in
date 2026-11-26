@@ -4,8 +4,8 @@
 
 export DH_VERBOSE = 1
 export npm_config_update_notifier = false
-# Ubuntu's versioned Rust toolchain (cargo-@RUST_VERSION@ / rustc-@RUST_VERSION@)
-export PATH := /usr/lib/rust-@RUST_VERSION@/bin:$(PATH)
+# The release's default Rust (cargo/rustc >= @RUST_VERSION@, see debian/control): Ubuntu
+# drops old versioned toolchains (rustc-X.Y) from newer releases, so don't pin one.
 # The injected RUSTFLAGS could fail the build
 unexport RUSTFLAGS
 

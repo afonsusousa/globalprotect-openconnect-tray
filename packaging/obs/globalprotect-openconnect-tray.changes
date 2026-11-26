@@ -14,6 +14,8 @@ Thu Nov 26 13:28:33 UTC 2026 - afonsusousa <afonso.rocha@outlook.com>
 - New app icon in the GNOME (Adwaita) style: a blue shield with a
   globe. New tray icons to match, in libadwaita's colors; they show the
   connection state by color and mark (check, dots, globe).
+- Ubuntu: build with the release's default cargo/rustc (>= 1.91), not
+  a pinned rustc-1.91, which Ubuntu 26.10 doesn't ship.
 
 -------------------------------------------------------------------
 Tue Nov 3 18:28:35 UTC 2026 - afonsusousa <afonso.rocha@outlook.com>

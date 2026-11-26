@@ -69,7 +69,7 @@ echo "==> Upstream: cloning $GP_TAG with submodules"
 git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$GP_TAG" \
   --recurse-submodules --shallow-submodules "$UPSTREAM" "$STAGE/upstream" 2>&1 \
   | grep -v "is not a commit" || true
-# The Rust toolchain upstream builds with (Ubuntu's versioned rustc-X.Y packages).
+# The Rust toolchain upstream builds with: the minimum cargo/rustc the packages require.
 RUST_VERSION="$(sed -n 's/^RUST_VERSION ?= *//p' "$STAGE/upstream/Makefile")"
 echo "==> Upstream: make tarball OFFLINE=1 (vendors its crates; this takes a while)"
 make -C "$STAGE/upstream" tarball OFFLINE=1 >/dev/null 2>"$STAGE/upstream-tarball.log" \
