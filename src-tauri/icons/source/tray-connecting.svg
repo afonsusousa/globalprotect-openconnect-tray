@@ -1,0 +1,12 @@
+<!-- The app icon's shield, flat, in libadwaita's warning yellow, with three dots. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <g transform="translate(32 32) scale(0.6) translate(-64 -62)">
+    <path d="M64 14 102 27v33c0 28-22 44-38 50-16-6-38-22-38-50V27Z"
+          fill="#e5a50a" stroke="#e5a50a" stroke-width="8" stroke-linejoin="round"/>
+    <g fill="#fff">
+      <circle cx="42" cy="57" r="7.5"/>
+      <circle cx="64" cy="57" r="7.5"/>
+      <circle cx="86" cy="57" r="7.5"/>
+    </g>
+  </g>
+</svg>

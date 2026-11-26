@@ -11,6 +11,9 @@ Thu Nov 26 13:28:33 UTC 2026 - afonsusousa <afonso.rocha@outlook.com>
 - Show desktop notifications when the connection is lost, restored, or
   cannot be restored.
 - Add "Start at login" to the tray and window menus.
+- New app icon in the GNOME (Adwaita) style: a blue shield with a
+  globe. New tray icons to match, in libadwaita's colors; they show the
+  connection state by color and mark (check, dots, globe).
 
 -------------------------------------------------------------------
 Tue Nov 3 18:28:35 UTC 2026 - afonsusousa <afonso.rocha@outlook.com>

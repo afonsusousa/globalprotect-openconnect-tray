@@ -1,0 +1,22 @@
+<!--
+  App icon in the GNOME (Adwaita) app icon style: the object itself on a 128 px grid,
+  seen from the front with its thickness showing below, lit from the top, flat colors
+  from the GNOME palette (Blue 3 face, Blue 5 side), no shadows.
+  The shield's corners are rounded by stroking it in its own color.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <g stroke-width="8" stroke-linejoin="round">
+    <!-- side: the same shield 6 px lower -->
+    <path transform="translate(0 6)" d="M64 14 102 27v33c0 28-22 44-38 50-16-6-38-22-38-50V27Z"
+          fill="#1a5fb4" stroke="#1a5fb4"/>
+    <!-- face -->
+    <path d="M64 14 102 27v33c0 28-22 44-38 50-16-6-38-22-38-50V27Z" fill="#3584e4" stroke="#3584e4"/>
+  </g>
+  <!-- a faint highlight along the top edges, where the light hits -->
+  <path d="M25.5 24.6 64 11.6 102.5 24.6" fill="none" stroke="#62a0ea" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <g fill="none" stroke="#fff" stroke-width="6" stroke-linecap="round">
+    <circle cx="64" cy="56" r="23"/>
+    <ellipse cx="64" cy="56" rx="9.5" ry="23"/>
+    <path d="M41 56h46"/>
+  </g>
+</svg>
