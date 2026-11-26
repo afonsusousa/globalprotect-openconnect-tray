@@ -128,8 +128,9 @@ cargo build --release --offline --locked
 %install
 make -C globalprotect-openconnect-%{gp_version} install DESTDIR=%{buildroot} PREFIX=%{_prefix} \
   OFFLINE=1 INCLUDE_GUI=0 BUILD_GUI_HELPER=0
-# Upstream's desktop entry launches the proprietary GUI, which isn't included.
-rm -f %{buildroot}%{_datadir}/applications/gpgui.desktop
+# Upstream's desktop entries launch the proprietary GUI (gpclient launch-gui), which
+# isn't included.
+rm -f %{buildroot}%{_datadir}/applications/{gpgui,gpgui-helper,gpauth}.desktop
 
 install -Dm755 src-tauri/target/release/%{name} %{buildroot}%{_bindir}/%{name}
 install -Dm644 packaging/%{name}.desktop %{buildroot}%{_datadir}/applications/%{name}.desktop
@@ -170,7 +171,6 @@ fi
 %{_datadir}/applications/%{name}.desktop
 %{_datadir}/icons/hicolor/*/apps/%{name}.png
 %{_datadir}/icons/hicolor/*/apps/gpgui.*
-%{_datadir}/icons/hicolor/scalable/status/gpgui-*.svg
 %dir %{_datadir}/icons/hicolor/256x256@2
 %dir %{_datadir}/icons/hicolor/256x256@2/apps
 %dir %{_datadir}/polkit-1

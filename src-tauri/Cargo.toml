@@ -1,6 +1,6 @@
 [package]
 name = "globalprotect-openconnect-tray"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 rust-version = "1.91"
 license = "GPL-3.0"
@@ -23,8 +23,8 @@ env_logger = "0.11"
 # The gpservice protocol client. Pin both to the upstream release that is installed:
 # gpservice only accepts clients built for its exact version. To target a new release,
 # change both tags (build.rs and the OBS spec read the version from here).
-gpapi = { git = "https://github.com/yuezk/GlobalProtect-openconnect", tag = "v3.2.0" }
-common = { git = "https://github.com/yuezk/GlobalProtect-openconnect", tag = "v3.2.0" }
+gpapi = { git = "https://github.com/yuezk/GlobalProtect-openconnect", tag = "v3.7.1" }
+common = { git = "https://github.com/yuezk/GlobalProtect-openconnect", tag = "v3.7.1" }
 tokio-tungstenite = "0.30"
 futures-util = "0.3"
 uuid = { version = "1", features = ["v4"] }

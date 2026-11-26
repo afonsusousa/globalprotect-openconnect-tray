@@ -24,7 +24,10 @@ use futures_util::{SinkExt, StreamExt};
 use gpapi::{
   gateway::Gateway,
   hip::HipSource,
-  os_profile::{OsProfile, runtime_client_os},
+  os_profile::{
+    OsProfile,
+    desktop::{collect_profile, runtime_client_os},
+  },
   service::{
     event::WsEvent,
     request::{ConnectRequest, DisconnectRequest, WsRequest},
@@ -34,7 +37,10 @@ use gpapi::{
     },
     vpn_state::{ConnectInfo, VpnState},
   },
-  session::{AuthenticatedGateway, ConnectionPlan, GatewayAuthentication, InternalSessionPolicy},
+  session::{
+    GatewayAuthentication, InternalSessionPolicy,
+    desktop::{AuthenticatedGateway, ConnectionPlan},
+  },
   utils::endpoint::ws_endpoint,
 };
 use serde::Serialize;
@@ -445,6 +451,9 @@ impl Vpn {
       }
       VpnState::Disconnecting => Status::Disconnecting,
       VpnState::Failed(message) => Status::Error { message },
+      VpnState::UnexpectedDisconnect { reason, .. } => Status::Error {
+        message: reason.unwrap_or_else(|| "The VPN disconnected unexpectedly".into()),
+      },
       VpnState::ReconnectRequired(_) => Status::Error {
         message: "The VPN session expired. Connect again to sign in.".into(),
       },
@@ -620,7 +629,12 @@ impl Vpn {
         return Err(Cancelled.into());
       }
     }
-    let request = build_connect_request(profile, cookie, host)?;
+    // Same OS profile gpclient used for gateway login, so the cookie stays valid. Collecting
+    // it reads host facts (with its own time limit), so keep it off the async workers.
+    let os_profile = tokio::task::spawn_blocking(|| collect_profile(OsProfile::builder(runtime_client_os()), None))
+      .await
+      .context("Cannot collect the OS profile")?;
+    let request = build_connect_request(profile, cookie, host, &os_profile)?;
     // Restarts the service if it stopped while we were signing in.
     self.start_service();
     self.request(WsRequest::Connect(Box::new(request))).await
@@ -641,7 +655,12 @@ impl Vpn {
   }
 }
 
-fn build_connect_request(profile: &Profile, cookie: String, host: String) -> anyhow::Result<ConnectRequest> {
+fn build_connect_request(
+  profile: &Profile,
+  cookie: String,
+  host: String,
+  os_profile: &OsProfile,
+) -> anyhow::Result<ConnectRequest> {
   let gateway = Gateway::new(host.clone(), host);
   let info = ConnectInfo::new(profile.portal.clone(), gateway.clone(), vec![gateway.clone()]);
   let plan = ConnectionPlan::new(
@@ -653,11 +672,9 @@ fn build_connect_request(profile: &Profile, cookie: String, host: String) -> any
     vec![],
     InternalSessionPolicy::default(),
   )?;
-  // Same OS profile gpclient used for gateway login, so the cookie stays valid.
-  let os_profile = OsProfile::builder(runtime_client_os()).build();
   Ok(
     ConnectRequest::new(info, plan)
-      .with_os_profile(&os_profile)
+      .with_os_profile(os_profile)
       .with_ignore_tls_errors(profile.ignore_tls_errors)
       .with_hip_source(if profile.hip {
         HipSource::Generated
@@ -812,9 +829,16 @@ mod tests {
       name: "Work".into(),
       ..Default::default()
     };
-    let request = build_connect_request(&profile, "authcookie=abc&user=alice".into(), "gw.example.com".into()).unwrap();
+    let os_profile = collect_profile(OsProfile::builder(runtime_client_os()), None);
+    let request = build_connect_request(
+      &profile,
+      "authcookie=abc&user=alice".into(),
+      "gw.example.com".into(),
+      &os_profile,
+    )
+    .unwrap();
     assert_eq!(request.plan().members()[0].gateway.server(), "gw.example.com");
-    assert!(build_connect_request(&profile, "nonsense".into(), "gw".into()).is_err());
+    assert!(build_connect_request(&profile, "nonsense".into(), "gw".into(), &os_profile).is_err());
   }
 
   #[test]

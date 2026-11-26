@@ -1,4 +1,11 @@
 -------------------------------------------------------------------
+Thu Nov 26 13:28:33 UTC 2026 - afonsusousa <afonso.rocha@outlook.com>
+
+- Update to 0.2.2.
+- Update GlobalProtect-openconnect to 3.7.1 (gpclient, gpservice,
+  gpauth): https://github.com/yuezk/GlobalProtect-openconnect/releases/tag/v3.7.1
+
+-------------------------------------------------------------------
 Tue Nov 3 18:28:35 UTC 2026 - afonsusousa <afonso.rocha@outlook.com>
 
 - Add Fedora 43, 44, 45 and Rawhide builds.

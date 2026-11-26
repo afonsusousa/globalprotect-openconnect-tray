@@ -36,8 +36,11 @@ override_dh_auto_build:
 
 override_dh_auto_install:
 	$(MAKE) -C $(UPSTREAM) install DESTDIR=$(DEST) PREFIX=/usr $(UPSTREAM_FLAGS)
-	# Upstream's desktop entry launches the proprietary GUI, which isn't included.
-	rm -f $(DEST)/usr/share/applications/gpgui.desktop
+	# Upstream's desktop entries launch the proprietary GUI (gpclient launch-gui), which
+	# isn't included.
+	rm -f $(DEST)/usr/share/applications/gpgui.desktop \
+		$(DEST)/usr/share/applications/gpgui-helper.desktop \
+		$(DEST)/usr/share/applications/gpauth.desktop
 	install -Dm755 src-tauri/target/release/globalprotect-openconnect-tray $(DEST)/usr/bin/globalprotect-openconnect-tray
 	install -Dm644 packaging/globalprotect-openconnect-tray.desktop $(DEST)/usr/share/applications/globalprotect-openconnect-tray.desktop
 	install -Dm644 src-tauri/icons/32x32.png $(DEST)/usr/share/icons/hicolor/32x32/apps/globalprotect-openconnect-tray.png
